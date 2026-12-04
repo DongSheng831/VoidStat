@@ -1,8 +1,8 @@
-use std::path::{Component, Path};
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use jwalk::{Parallelism, WalkDir};
 use tauri::{AppHandle, Emitter};
 
 use super::models::{ScanProgressPayload, ScanVolumeResult};
@@ -14,9 +14,6 @@ pub const EVENT_VOLUME_SCANNED: &str = "voidstat://volume-scanned";
 
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
 
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
 const SKIPPED_SYSTEM_DIRS: &[&str] = &[
     "$recycle.bin",
     "system volume information",
@@ -25,60 +22,38 @@ const SKIPPED_SYSTEM_DIRS: &[&str] = &[
 ];
 
 #[cfg(windows)]
-fn apply_background_thread_priority() {
+fn apply_below_normal_cpu_priority() {
     use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
     };
     unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        // Lower CPU scheduling priority so foreground apps & games never stutter,
+        // WITHOUT using THREAD_MODE_BACKGROUND_BEGIN (which throttles Windows disk I/O
+        // to IoPriorityVeryLow and makes SSD scans 10x-30x slower).
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
 }
 
 #[cfg(not(windows))]
-fn apply_background_thread_priority() {}
+fn apply_below_normal_cpu_priority() {}
 
-struct BackgroundPriorityGuard;
-
-impl BackgroundPriorityGuard {
-    fn enter() -> Self {
-        apply_background_thread_priority();
-        Self
-    }
-}
-
-impl Drop for BackgroundPriorityGuard {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        {
-            use windows::Win32::System::Threading::{
-                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END,
-            };
-            unsafe {
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
-            }
-        }
-    }
-}
-
-fn build_background_scan_pool() -> Result<Arc<rayon::ThreadPool>, String> {
+fn build_scan_pool() -> Result<Arc<rayon::ThreadPool>, String> {
     let logical_cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let num_threads = (logical_cpus / 2).clamp(2, 4);
+    // 4-8 threads saturate NVMe/SATA directory metadata queues without saturating CPU
+    let num_threads = (logical_cpus / 2).clamp(4, 8);
 
     rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
-        .thread_name(|i| format!("voidstat-bg-scan-{}", i))
-        .start_handler(|_| apply_background_thread_priority())
+        .thread_name(|i| format!("voidstat-scan-{}", i))
+        .start_handler(|_| apply_below_normal_cpu_priority())
         .build()
         .map(Arc::new)
-        .map_err(|e| format!("无法初始化后台低优先级扫描线程池: {}", e))
+        .map_err(|e| format!("无法初始化扫描线程池: {}", e))
 }
 
-fn should_skip_dir_entry(name: &str, is_symlink: bool, is_reparse_point: bool) -> bool {
-    if is_symlink || is_reparse_point {
-        return true;
-    }
+fn should_skip_system_dir_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     SKIPPED_SYSTEM_DIRS.contains(&lower.as_str())
 }
@@ -110,6 +85,299 @@ fn estimate_progress(scanned_bytes: u64, expected_bytes: u64, scanned_files: u64
     (est.round() as u8).clamp(2, 95)
 }
 
+struct ProgressTracker<'a> {
+    app: &'a AppHandle,
+    root_path: &'a str,
+    emit_volume_id: &'a str,
+    prior_files: u64,
+    prior_bytes: u64,
+    completed_volumes: usize,
+    total_volumes: usize,
+    denom_bytes: u64,
+    scanned_files: AtomicU64,
+    scanned_bytes: AtomicU64,
+    last_emit: Mutex<Instant>,
+}
+
+impl<'a> ProgressTracker<'a> {
+    fn record_dir_batch(&self, files: u64, bytes: u64) {
+        if files == 0 && bytes == 0 {
+            return;
+        }
+        let local_files = self.scanned_files.fetch_add(files, Ordering::Relaxed) + files;
+        let local_bytes = self.scanned_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+
+        // Try-lock avoids any contention between worker threads; only one thread emits per 250ms
+        if let Ok(mut guard) = self.last_emit.try_lock() {
+            if guard.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                *guard = Instant::now();
+                drop(guard);
+
+                let total_files = self.prior_files.saturating_add(local_files);
+                let total_bytes = self.prior_bytes.saturating_add(local_bytes);
+                let prog = estimate_progress(total_bytes, self.denom_bytes, total_files);
+
+                let _ = self.app.emit(
+                    EVENT_SCAN_PROGRESS,
+                    ScanProgressPayload {
+                        volume_id: self.emit_volume_id.to_string(),
+                        root_path: self.root_path.to_string(),
+                        scanned_files: total_files,
+                        scanned_bytes: total_bytes,
+                        completed_volumes: self.completed_volumes,
+                        total_volumes: self.total_volumes,
+                        progress: prog,
+                        done: false,
+                    },
+                );
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_fast_scan {
+    use rayon::prelude::*;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+        WIN32_FIND_DATAW,
+    };
+
+    use super::{should_skip_system_dir_name, ProgressTracker};
+    use crate::disk::tree::{DirAccumulator, TreeBuildConfig};
+
+    const ATTR_DIR: u32 = FILE_ATTRIBUTE_DIRECTORY.0;
+    const ATTR_REPARSE: u32 = FILE_ATTRIBUTE_REPARSE_POINT.0;
+
+    /// Converts a path like `C:\` or `\\server\share` to an extended-length UTF-16 prefix
+    /// (`\\?\C:` or `\\?\UNC\server\share`) WITHOUT trailing backslash, supporting paths > 260 chars.
+    pub fn to_extended_utf16_no_trailing_sep(root_path: &str) -> Vec<u16> {
+        let trimmed = root_path.trim().replace('/', "\\");
+        let no_trail = trimmed.trim_end_matches('\\');
+
+        let extended = if no_trail.starts_with(r"\\?\") {
+            no_trail.to_string()
+        } else if let Some(unc_rest) = no_trail.strip_prefix(r"\\") {
+            format!(r"\\?\UNC\{}", unc_rest)
+        } else {
+            format!(r"\\?\{}", no_trail)
+        };
+
+        OsStr::new(&extended).encode_wide().collect()
+    }
+
+    #[inline]
+    fn make_search_pattern(dir_no_sep: &[u16]) -> Vec<u16> {
+        let mut buf = Vec::with_capacity(dir_no_sep.len() + 3);
+        buf.extend_from_slice(dir_no_sep);
+        buf.push(b'\\' as u16);
+        buf.push(b'*' as u16);
+        buf.push(0);
+        buf
+    }
+
+    #[inline]
+    fn join_child_utf16(dir_no_sep: &[u16], child_name: &[u16]) -> Vec<u16> {
+        let mut buf = Vec::with_capacity(dir_no_sep.len() + 1 + child_name.len());
+        buf.extend_from_slice(dir_no_sep);
+        buf.push(b'\\' as u16);
+        buf.extend_from_slice(child_name);
+        buf
+    }
+
+    #[inline]
+    fn wide_name_slice(raw: &[u16; 260]) -> &[u16] {
+        let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+        &raw[..len]
+    }
+
+    #[inline]
+    fn is_dot_or_dotdot(name: &[u16]) -> bool {
+        (name.len() == 1 && name[0] == b'.' as u16)
+            || (name.len() == 2 && name[0] == b'.' as u16 && name[1] == b'.' as u16)
+    }
+
+    /// Ultra-fast zero-String-allocation recursive byte summation for directories deeper than
+    /// `max_depth`. Uses `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)` with
+    /// zero per-file `stat` syscalls.
+    fn sum_deep_dir_fast(dir_no_sep: &[u16], tracker: &ProgressTracker<'_>) -> u64 {
+        let pattern = make_search_pattern(dir_no_sep);
+        let mut find_data = WIN32_FIND_DATAW::default();
+
+        let handle = match unsafe {
+            FindFirstFileExW(
+                PCWSTR::from_raw(pattern.as_ptr()),
+                FindExInfoBasic,
+                (&mut find_data as *mut WIN32_FIND_DATAW).cast(),
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        } {
+            Ok(h) => h,
+            Err(_) => return 0,
+        };
+
+        let mut local_files: u64 = 0;
+        let mut local_bytes: u64 = 0;
+        let mut subdirs: Vec<Vec<u16>> = Vec::new();
+
+        loop {
+            let name_u16 = wide_name_slice(&find_data.cFileName);
+            if !is_dot_or_dotdot(name_u16) {
+                let attrs = find_data.dwFileAttributes;
+                if (attrs & ATTR_REPARSE) == 0 {
+                    if (attrs & ATTR_DIR) != 0 {
+                        subdirs.push(join_child_utf16(dir_no_sep, name_u16));
+                    } else {
+                        let size =
+                            ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
+                        local_files += 1;
+                        local_bytes = local_bytes.saturating_add(size);
+                    }
+                }
+            }
+
+            if unsafe { FindNextFileW(handle, &mut find_data) }.is_err() {
+                break;
+            }
+        }
+
+        let _ = unsafe { FindClose(handle) };
+        tracker.record_dir_batch(local_files, local_bytes);
+
+        let sub_bytes: u64 = if subdirs.len() >= 4 {
+            subdirs
+                .par_iter()
+                .map(|sub| sum_deep_dir_fast(sub, tracker))
+                .sum()
+        } else {
+            subdirs
+                .iter()
+                .map(|sub| sum_deep_dir_fast(sub, tracker))
+                .sum()
+        };
+
+        local_bytes.saturating_add(sub_bytes)
+    }
+
+    /// Parallel directory scanner using `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)`.
+    /// Builds `DirAccumulator` directly in-place with zero `strip_prefix` and zero per-file `stat` calls.
+    pub fn scan_dir_parallel(
+        dir_no_sep: &[u16],
+        depth: usize,
+        config: &TreeBuildConfig,
+        tracker: &ProgressTracker<'_>,
+    ) -> DirAccumulator {
+        let mut acc = DirAccumulator::default();
+        let pattern = make_search_pattern(dir_no_sep);
+        let mut find_data = WIN32_FIND_DATAW::default();
+
+        let handle = match unsafe {
+            FindFirstFileExW(
+                PCWSTR::from_raw(pattern.as_ptr()),
+                FindExInfoBasic,
+                (&mut find_data as *mut WIN32_FIND_DATAW).cast(),
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        } {
+            Ok(h) => h,
+            Err(_) => return acc,
+        };
+
+        let mut local_files: u64 = 0;
+        let mut local_bytes: u64 = 0;
+        let mut subdirs: Vec<(String, Vec<u16>)> = Vec::new();
+        let mut deep_subdirs: Vec<Vec<u16>> = Vec::new();
+        let next_is_deep = depth >= config.max_depth;
+
+        loop {
+            let name_u16 = wide_name_slice(&find_data.cFileName);
+            if !is_dot_or_dotdot(name_u16) {
+                let attrs = find_data.dwFileAttributes;
+                if (attrs & ATTR_REPARSE) == 0 {
+                    if (attrs & ATTR_DIR) != 0 {
+                        if next_is_deep {
+                            // At max_depth, only check root-level skipped names if depth == 0
+                            deep_subdirs.push(join_child_utf16(dir_no_sep, name_u16));
+                        } else {
+                            let name_str = String::from_utf16_lossy(name_u16);
+                            if !(depth <= 1 && should_skip_system_dir_name(&name_str)) {
+                                subdirs.push((name_str, join_child_utf16(dir_no_sep, name_u16)));
+                            }
+                        }
+                    } else {
+                        let size =
+                            ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
+                        local_files += 1;
+                        local_bytes = local_bytes.saturating_add(size);
+                        if size > 0 {
+                            acc.insert_direct_file_lazy(size, config.max_children_per_dir, || {
+                                String::from_utf16_lossy(name_u16)
+                            });
+                        }
+                    }
+                }
+            }
+
+            if unsafe { FindNextFileW(handle, &mut find_data) }.is_err() {
+                break;
+            }
+        }
+
+        let _ = unsafe { FindClose(handle) };
+        tracker.record_dir_batch(local_files, local_bytes);
+
+        if !deep_subdirs.is_empty() {
+            let deep_bytes: u64 = if deep_subdirs.len() >= 2 {
+                deep_subdirs
+                    .par_iter()
+                    .map(|sub| sum_deep_dir_fast(sub, tracker))
+                    .sum()
+            } else {
+                deep_subdirs
+                    .iter()
+                    .map(|sub| sum_deep_dir_fast(sub, tracker))
+                    .sum()
+            };
+            acc.other_small_bytes = acc.other_small_bytes.saturating_add(deep_bytes);
+        }
+
+        if !subdirs.is_empty() {
+            let scanned_subs: Vec<(String, DirAccumulator)> = if subdirs.len() >= 2 && depth <= 3 {
+                subdirs
+                    .into_par_iter()
+                    .map(|(name, sub_path)| {
+                        let sub_acc = scan_dir_parallel(&sub_path, depth + 1, config, tracker);
+                        (name, sub_acc)
+                    })
+                    .collect()
+            } else {
+                subdirs
+                    .into_iter()
+                    .map(|(name, sub_path)| {
+                        let sub_acc = scan_dir_parallel(&sub_path, depth + 1, config, tracker);
+                        (name, sub_acc)
+                    })
+                    .collect()
+            };
+
+            acc.subdirs.reserve(scanned_subs.len());
+            for (name, sub_acc) in scanned_subs {
+                acc.subdirs.insert(name, sub_acc);
+            }
+        }
+
+        acc
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_single_volume_blocking(
     app: &AppHandle,
@@ -125,109 +393,84 @@ fn scan_single_volume_blocking(
     total_volumes: usize,
     total_expected_bytes: u64,
     emit_volume_id: &str,
-    last_emit: &mut Instant,
 ) -> ScanVolumeResult {
-    let root = Path::new(root_path);
-    let mut acc = DirAccumulator::default();
-    let mut local_files: u64 = 0;
-    let mut local_bytes: u64 = 0;
+    let denom_bytes = if total_expected_bytes > 0 {
+        total_expected_bytes
+    } else {
+        expected_used_bytes
+    };
 
-    let walker = WalkDir::new(root)
-        .skip_hidden(false)
-        .follow_links(false)
-        .parallelism(Parallelism::RayonExistingPool {
-            pool: Arc::clone(pool),
-            busy_timeout: None,
-        })
-        .process_read_dir(|_depth, _path, _read_dir_state, children| {
-            children.retain(|dir_entry_res| {
-                let Ok(dir_entry) = dir_entry_res else {
-                    return false;
-                };
-                let is_symlink = dir_entry.file_type.is_symlink();
-                #[cfg(windows)]
-                let is_reparse = {
-                    use std::os::windows::fs::MetadataExt;
-                    dir_entry
-                        .metadata()
-                        .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
-                        .unwrap_or(false)
-                };
-                #[cfg(not(windows))]
-                let is_reparse = false;
+    let tracker = ProgressTracker {
+        app,
+        root_path,
+        emit_volume_id,
+        prior_files,
+        prior_bytes,
+        completed_volumes,
+        total_volumes,
+        denom_bytes,
+        scanned_files: AtomicU64::new(0),
+        scanned_bytes: AtomicU64::new(0),
+        last_emit: Mutex::new(Instant::now()),
+    };
 
-                let name = dir_entry.file_name.to_string_lossy();
-                !should_skip_dir_entry(&name, is_symlink, is_reparse)
+    #[cfg(windows)]
+    let acc = {
+        let root_utf16 = win_fast_scan::to_extended_utf16_no_trailing_sep(root_path);
+        pool.install(|| win_fast_scan::scan_dir_parallel(&root_utf16, 0, config, &tracker))
+    };
+
+    #[cfg(not(windows))]
+    let acc = {
+        use jwalk::{Parallelism, WalkDir};
+        use std::path::Component;
+
+        let root = Path::new(root_path);
+        let mut acc = DirAccumulator::default();
+        let walker = WalkDir::new(root)
+            .skip_hidden(false)
+            .follow_links(false)
+            .parallelism(Parallelism::RayonExistingPool {
+                pool: Arc::clone(pool),
+                busy_timeout: None,
             });
-        });
 
-    for entry_res in walker {
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
+        for entry_res in walker {
+            let Ok(entry) = entry_res else { continue };
+            if entry.file_type().is_symlink() || !entry.file_type().is_file() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let file_bytes = meta.len();
+            tracker.record_dir_batch(1, file_bytes);
 
-        if entry.file_type().is_symlink() || !entry.file_type().is_file() {
-            continue;
-        }
-
-        let file_bytes = match entry.metadata() {
-            Ok(meta) => meta.len(),
-            Err(_) => continue,
-        };
-
-        local_files = local_files.saturating_add(1);
-        local_bytes = local_bytes.saturating_add(file_bytes);
-
-        if file_bytes > 0 {
-            let entry_path = entry.path();
-            if let Ok(rel_path) = entry_path.strip_prefix(root) {
-                let comp_strings: Vec<String> = rel_path
-                    .components()
-                    .filter_map(|c| match c {
-                        Component::Normal(os) => Some(os.to_string_lossy().to_string()),
-                        _ => None,
-                    })
-                    .collect();
-                if !comp_strings.is_empty() {
-                    let comp_refs: Vec<&str> = comp_strings.iter().map(String::as_str).collect();
-                    acc.insert_file(
-                        &comp_refs,
-                        file_bytes,
-                        config.max_depth,
-                        config.max_children_per_dir,
-                    );
+            if file_bytes > 0 {
+                let entry_path = entry.path();
+                if let Ok(rel_path) = entry_path.strip_prefix(root) {
+                    let comp_strings: Vec<String> = rel_path
+                        .components()
+                        .filter_map(|c| match c {
+                            Component::Normal(os) => Some(os.to_string_lossy().to_string()),
+                            _ => None,
+                        })
+                        .collect();
+                    if !comp_strings.is_empty() {
+                        let comp_refs: Vec<&str> = comp_strings.iter().map(String::as_str).collect();
+                        acc.insert_file(
+                            &comp_refs,
+                            file_bytes,
+                            config.max_depth,
+                            config.max_children_per_dir,
+                        );
+                    }
                 }
             }
         }
+        acc
+    };
 
-        // Strict >= 250ms throttle; payload carries only scalar counts/bytes (no tree mid-scan)
-        if local_files % 512 == 0 && last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-            *last_emit = Instant::now();
-            let total_files_so_far = prior_files.saturating_add(local_files);
-            let total_bytes_so_far = prior_bytes.saturating_add(local_bytes);
-            let denom = if total_expected_bytes > 0 {
-                total_expected_bytes
-            } else {
-                expected_used_bytes
-            };
-            let prog = estimate_progress(total_bytes_so_far, denom, total_files_so_far);
-
-            let _ = app.emit(
-                EVENT_SCAN_PROGRESS,
-                ScanProgressPayload {
-                    volume_id: emit_volume_id.to_string(),
-                    root_path: root_path.to_string(),
-                    scanned_files: total_files_so_far,
-                    scanned_bytes: total_bytes_so_far,
-                    completed_volumes,
-                    total_volumes,
-                    progress: prog,
-                    done: false,
-                },
-            );
-        }
-    }
+    let local_files = tracker.scanned_files.load(Ordering::Relaxed);
+    let local_bytes = tracker.scanned_bytes.load(Ordering::Relaxed);
 
     let root_node_id = format!("{}-root", volume_id.to_ascii_lowercase());
     let tree_root = acc.finalize(&root_node_id, root_display_name, config);
@@ -252,8 +495,8 @@ pub async fn scan_volume(app: AppHandle, root_path: String) -> Result<ScanVolume
     }
 
     tauri::async_runtime::spawn_blocking(move || {
-        let _bg_guard = BackgroundPriorityGuard::enter();
-        let pool = build_background_scan_pool()?;
+        apply_below_normal_cpu_priority();
+        let pool = build_scan_pool()?;
 
         let (volume_id, root_display) = normalize_root_display(&trimmed);
         let volumes = list_volumes_sync();
@@ -278,7 +521,6 @@ pub async fn scan_volume(app: AppHandle, root_path: String) -> Result<ScanVolume
         );
 
         let config = TreeBuildConfig::default();
-        let mut last_emit = Instant::now();
         let result = scan_single_volume_blocking(
             &app,
             &pool,
@@ -293,7 +535,6 @@ pub async fn scan_volume(app: AppHandle, root_path: String) -> Result<ScanVolume
             1,
             expected_used,
             &volume_id,
-            &mut last_emit,
         );
 
         let _ = app.emit(EVENT_VOLUME_SCANNED, &result);
@@ -320,8 +561,8 @@ pub async fn scan_volume(app: AppHandle, root_path: String) -> Result<ScanVolume
 #[tauri::command]
 pub async fn scan_all_volumes(app: AppHandle) -> Result<Vec<ScanVolumeResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _bg_guard = BackgroundPriorityGuard::enter();
-        let pool = build_background_scan_pool()?;
+        apply_below_normal_cpu_priority();
+        let pool = build_scan_pool()?;
 
         let volumes = list_volumes_sync();
         let total_volumes = volumes.len();
@@ -347,7 +588,6 @@ pub async fn scan_all_volumes(app: AppHandle) -> Result<Vec<ScanVolumeResult>, S
         let mut results: Vec<ScanVolumeResult> = Vec::with_capacity(total_volumes);
         let mut total_files: u64 = 0;
         let mut total_bytes: u64 = 0;
-        let mut last_emit = Instant::now();
 
         let _ = app.emit(
             EVENT_SCAN_PROGRESS,
@@ -379,7 +619,6 @@ pub async fn scan_all_volumes(app: AppHandle) -> Result<Vec<ScanVolumeResult>, S
                 total_volumes,
                 total_expected_bytes,
                 &vol.id,
-                &mut last_emit,
             );
 
             total_files = total_files.saturating_add(result.scanned_files);
@@ -394,7 +633,6 @@ pub async fn scan_all_volumes(app: AppHandle) -> Result<Vec<ScanVolumeResult>, S
             } else {
                 estimate_progress(total_bytes, total_expected_bytes, total_files)
             };
-            last_emit = Instant::now();
             let _ = app.emit(
                 EVENT_SCAN_PROGRESS,
                 ScanProgressPayload {

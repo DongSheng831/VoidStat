@@ -42,6 +42,34 @@ pub struct DirAccumulator {
 }
 
 impl DirAccumulator {
+    /// Zero-allocation fast path for inserting a file directly into this directory's
+    /// Top-K list. `make_name` is ONLY invoked if the file actually enters `top_files`.
+    pub fn insert_direct_file_lazy<F>(&mut self, size_bytes: u64, max_streaming_files: usize, make_name: F)
+    where
+        F: FnOnce() -> String,
+    {
+        if size_bytes == 0 {
+            return;
+        }
+        let cap = max_streaming_files.max(1);
+        if self.top_files.len() < cap {
+            self.top_files.push((make_name(), size_bytes));
+        } else if let Some((min_idx, &(_, min_bytes))) = self
+            .top_files
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, sz))| *sz)
+        {
+            if size_bytes <= min_bytes {
+                self.other_small_bytes = self.other_small_bytes.saturating_add(size_bytes);
+            } else {
+                let evicted_bytes = self.top_files[min_idx].1;
+                self.other_small_bytes = self.other_small_bytes.saturating_add(evicted_bytes);
+                self.top_files[min_idx] = (make_name(), size_bytes);
+            }
+        }
+    }
+
     pub fn insert_file(
         &mut self,
         components: &[&str],
