@@ -1,8 +1,9 @@
 use std::sync::Arc;
-use tauri::WindowEvent;
+use tauri::{Manager, WindowEvent};
 
 mod disk;
 mod memory;
+mod single_instance;
 mod tray;
 
 #[tauri::command]
@@ -12,11 +13,24 @@ fn health_check() -> &'static str {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Enforce single instance before spinning up WebView2; if already running,
+    // signal the existing instance to restore & focus its window, then exit cleanly.
+    let Some(single_instance_guard) = single_instance::acquire_or_activate_existing() else {
+        return;
+    };
+
     let memory_state = Arc::new(memory::monitor::MemoryMonitorState::new());
 
     tauri::Builder::default()
         .manage(memory_state)
-        .setup(|app| {
+        .setup(move |app| {
+            single_instance::spawn_activation_listener(
+                &single_instance_guard,
+                app.handle().clone(),
+            );
+            // Keep the Named Mutex + Event handles alive for the entire app lifetime.
+            app.manage(single_instance_guard);
+
             tray::setup_tray_and_shortcuts(app)?;
             tray::show_main_window(app.handle());
             Ok(())
