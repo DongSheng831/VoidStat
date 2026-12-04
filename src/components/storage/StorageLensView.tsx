@@ -27,6 +27,7 @@ interface StorageLensViewProps {
   hoveredNodeId: string | null;
   hoveredAncestors: Set<string>;
   stagedIds: Set<string>;
+  beginnerSafeMode: boolean;
   onChangeVizMode: (mode: VizMode) => void;
   onChangeDepth: (depth: DepthSetting) => void;
   onChangeSearch: (query: string) => void;
@@ -54,6 +55,7 @@ export function StorageLensView({
   hoveredNodeId,
   hoveredAncestors,
   stagedIds,
+  beginnerSafeMode,
   onChangeVizMode,
   onChangeDepth,
   onChangeSearch,
@@ -104,6 +106,7 @@ export function StorageLensView({
             hoveredNodeId={hoveredNodeId}
             hoveredAncestors={hoveredAncestors}
             stagedIds={stagedIds}
+            beginnerSafeMode={beginnerSafeMode}
             searchQuery={searchQuery}
             minSizeGB={minSizeGB}
             categoryFilter={categoryFilter}

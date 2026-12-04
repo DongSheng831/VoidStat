@@ -75,6 +75,8 @@ export interface StagedItem {
   fullPath: string;
   sizeGB: number;
   category: CategoryKey;
+  safetyLevel?: 'forbidden' | 'caution' | 'safe';
+  safetyReason?: string;
 }
 
 export interface BlackholeGroup {

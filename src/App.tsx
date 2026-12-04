@@ -45,6 +45,7 @@ import type {
   VizMode,
 } from './types';
 import { formatSize } from './utils/format';
+import { classifyPathSafety, isBlockedByShield } from './utils/safety';
 import {
   collectCleanableItems,
   computeTree,
@@ -99,6 +100,14 @@ export default function App() {
   const [purgeDrawerOpen, setPurgeDrawerOpen] = useState<boolean>(false);
   const [isDragOverDock, setIsDragOverDock] = useState<boolean>(false);
   const [isPurging, setIsPurging] = useState<boolean>(false);
+  const [beginnerSafeMode, setBeginnerSafeMode] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('voidstat:beginner-safe-mode');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
 
   // Memory Core state (dynamic real RAM in Tauri, 64 GB in browser preview)
   const [totalRamGB, setTotalRamGB] = useState<number>(TOTAL_RAM_GB);
@@ -129,6 +138,24 @@ export default function App() {
     setToast({ message, tone });
     toastTimer.current = window.setTimeout(() => setToast(null), 3600);
   }, []);
+
+  const handleToggleBeginnerSafeMode = useCallback(() => {
+    setBeginnerSafeMode((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('voidstat:beginner-safe-mode', String(next));
+      } catch {
+        // ignore storage errors
+      }
+      showToast(
+        next
+          ? '🛡️ 已开启「新手护盾」：已自动锁定系统运行文件、Program Files 与 AppData 配置目录'
+          : '⚠️ 已切换为「专家模式」：允许暂存已安装程序与 C 盘运行文件（系统禁区仍保持硬锁）',
+        next ? 'emerald' : 'amber'
+      );
+      return next;
+    });
+  }, [showToast]);
 
   useEffect(() => {
     return () => {
@@ -631,6 +658,18 @@ export default function App() {
   const stageItem = useCallback(
     (node: FileNode) => {
       if (node.isDriveRoot || node.id === 'ALL-ROOT' || stagedIds.has(node.id)) return;
+      const safety = classifyPathSafety(node.fullPath || node.name, node.name, node.isDriveRoot);
+      if (safety.level === 'forbidden') {
+        showToast(`🔒 已拦截（${safety.badge}）：${safety.reason}`, 'rose');
+        return;
+      }
+      if (isBlockedByShield(safety, beginnerSafeMode)) {
+        showToast(
+          `🛡️ 新手护盾已拦截（${safety.badge}）：${safety.reason}。如需强制清理请先点击顶部关闭「新手护盾」`,
+          'amber'
+        );
+        return;
+      }
       setStagedItems((prev) => [
         ...prev,
         {
@@ -640,35 +679,60 @@ export default function App() {
           fullPath: node.fullPath || node.name,
           sizeGB: node.computedSize,
           category: node.category,
+          safetyLevel: safety.level,
+          safetyReason: safety.reason,
         },
       ]);
       showToast(
-        `已将 ${node.driveId}:\\ ${node.name} (${formatSize(node.computedSize)}) 送入暂存清理舱`,
+        safety.level === 'caution'
+          ? `⚠️ 已暂存高危项 ${node.name}（${safety.badge}），执行清理前需二次确认`
+          : `已将 ${node.driveId}:\\ ${node.name} (${formatSize(node.computedSize)}) 送入暂存清理舱`,
         'amber'
       );
     },
-    [stagedIds, activeDriveId, showToast]
+    [stagedIds, activeDriveId, beginnerSafeMode, showToast]
   );
 
   const stageMultiple = (nodes: FileNode[]) => {
-    const newOnes = nodes.filter((n) => !stagedIds.has(n.id));
-    if (!newOnes.length) {
+    const candidates = nodes.filter((n) => !stagedIds.has(n.id));
+    if (!candidates.length) {
       showToast('所选项目已在暂存清理舱中', 'cyan');
       return;
     }
-    const added = newOnes.reduce((s, n) => s + n.computedSize, 0);
+    const allowed: { node: FileNode; safety: ReturnType<typeof classifyPathSafety> }[] = [];
+    let blockedCount = 0;
+    for (const node of candidates) {
+      const safety = classifyPathSafety(node.fullPath || node.name, node.name, node.isDriveRoot);
+      if (isBlockedByShield(safety, beginnerSafeMode)) {
+        blockedCount += 1;
+      } else {
+        allowed.push({ node, safety });
+      }
+    }
+    if (!allowed.length) {
+      showToast(`🛡️ 新手护盾已拦截全部 ${blockedCount} 项受保护路径`, 'amber');
+      return;
+    }
+    const added = allowed.reduce((s, x) => s + x.node.computedSize, 0);
     setStagedItems((prev) => [
       ...prev,
-      ...newOnes.map((n) => ({
+      ...allowed.map(({ node: n, safety }) => ({
         id: n.id,
         driveId: n.driveId || 'ALL',
         name: n.name,
         fullPath: n.fullPath,
         sizeGB: n.computedSize,
         category: n.category,
+        safetyLevel: safety.level,
+        safetyReason: safety.reason,
       })),
     ]);
-    showToast(`已跨盘暂存 ${newOnes.length} 项，预计释放 ${formatSize(added)}`, 'amber');
+    showToast(
+      blockedCount > 0
+        ? `已跨盘暂存 ${allowed.length} 项（预计释放 ${formatSize(added)}），已自动跳过 ${blockedCount} 项受保护路径`
+        : `已跨盘暂存 ${allowed.length} 项，预计释放 ${formatSize(added)}`,
+      'amber'
+    );
   };
 
   const executePurge = async () => {
@@ -798,8 +862,10 @@ export default function App() {
       <TitleBar
         activeTab={activeTab}
         isScanning={isScanning}
+        beginnerSafeMode={beginnerSafeMode}
         onSelectTab={setActiveTab}
         onRescanAll={handleRescanAll}
+        onToggleBeginnerSafeMode={handleToggleBeginnerSafeMode}
         onOpenMountModal={() => setShowMountModal(true)}
         onOpenMiniHud={() => {
           if (isTauriRuntime()) {
@@ -848,6 +914,7 @@ export default function App() {
               hoveredNodeId={hoveredNodeId}
               hoveredAncestors={hoveredAncestors}
               stagedIds={stagedIds}
+              beginnerSafeMode={beginnerSafeMode}
               onChangeVizMode={setVizMode}
               onChangeDepth={setDepthSetting}
               onChangeSearch={setSearchQuery}
@@ -916,6 +983,7 @@ export default function App() {
 
       <ContextMenu
         contextMenu={contextMenu}
+        beginnerSafeMode={beginnerSafeMode}
         onDrillDown={handleDrillDown}
         onStageItem={stageItem}
         onCopyPath={copyPath}

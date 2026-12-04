@@ -15,6 +15,13 @@ const PROTECTED_SUBTREES: &[&str] = &[
     "windows\\inf",
     "windows\\drivers",
     "windows\\system",
+    "boot",
+    "efi",
+    "programdata\\microsoft\\windows",
+    "programdata\\microsoft\\windows defender",
+    "programdata\\microsoft\\crypto",
+    "programdata\\microsoft\\protect",
+    "programdata\\package cache",
     "$recycle.bin",
     "system volume information",
     "recovery",
@@ -28,9 +35,48 @@ const PROTECTED_EXACT_DIRS: &[&str] = &[
     "program files",
     "program files (x86)",
     "programdata",
+    "programdata\\microsoft",
     "users",
-    "boot",
     "perflogs",
+    "msocache",
+];
+
+/// Critical system/boot/paging files directly at drive root (e.g., `C:\pagefile.sys`, `C:\bootmgr`).
+const PROTECTED_ROOT_FILES: &[&str] = &[
+    "bootmgr",
+    "bootnxt",
+    "bootsect.bak",
+    "pagefile.sys",
+    "hiberfil.sys",
+    "swapfile.sys",
+    "dumpstack.log.tmp",
+    "ntldr",
+    "io.sys",
+    "msdos.sys",
+];
+
+/// Core user-profile root folders & registry hives (`Users\<name>\<item>`) that must never
+/// be wiped as a whole (nested cache/temp folders inside `AppData\Local\Temp` remain allowed).
+const PROTECTED_USER_EXACT_ITEMS: &[&str] = &[
+    "appdata",
+    "appdata\\local",
+    "appdata\\roaming",
+    "appdata\\locallow",
+    "desktop",
+    "documents",
+    "pictures",
+    "videos",
+    "music",
+    "favorites",
+    "contacts",
+    "saved games",
+    "searches",
+    "links",
+    "onedrive",
+    "ntuser.dat",
+    "ntuser.dat.log1",
+    "ntuser.dat.log2",
+    "usrclass.dat",
 ];
 
 /// Subdirectories inside `Windows\` where concrete child items (not the folder itself)
@@ -149,19 +195,27 @@ pub fn validate_purge_path(raw: &str) -> Result<PathBuf, String> {
         return Err(format!("禁止清理磁盘根目录: {}", normalized));
     }
 
-    // 3. Block exact protected top-level directories
+    // 3. Block virtual aggregation placeholder node (`其他小文件`)
+    if rel.ends_with("\\其他小文件") || rel == "其他小文件" {
+        return Err("「其他小文件」为统计聚合节点，请下钻进入目录后单独选择具体文件".to_string());
+    }
+
+    // 4. Block exact protected top-level directories & root boot/paging files
     if PROTECTED_EXACT_DIRS.iter().any(|&p| rel == p) {
         return Err(format!("受保护的系统关键目录禁止清理: {}", normalized));
     }
+    if PROTECTED_ROOT_FILES.iter().any(|&f| rel == f) {
+        return Err(format!("受保护的系统启动/虚拟内存文件禁止清理: {}", normalized));
+    }
 
-    // 4. Block protected subtrees in their entirety
+    // 5. Block protected subtrees in their entirety
     for &subtree in PROTECTED_SUBTREES {
         if rel == subtree || rel.starts_with(&format!("{}\\", subtree)) {
             return Err(format!("受保护的系统核心路径禁止清理: {}", normalized));
         }
     }
 
-    // 5. Any path under `Windows\` is blocked UNLESS it is a concrete item inside an allowed temp root
+    // 6. Any path under `Windows\` is blocked UNLESS it is a concrete item inside an allowed temp root
     if rel.starts_with("windows\\") {
         let allowed = ALLOWED_WINDOWS_CHILD_ROOTS
             .iter()
@@ -171,10 +225,19 @@ pub fn validate_purge_path(raw: &str) -> Result<PathBuf, String> {
         }
     }
 
-    // 6. Protect individual user profile root directory (e.g. `C:\Users\Admin`), while allowing nested caches
+    // 7. Protect individual user profile root directory (`C:\Users\Admin`) and core profile roots
+    //    (`AppData`, `AppData\Local`, `Desktop`, `Documents`, `NTUSER.DAT`, etc.) while allowing nested caches
     if let Some(after_users) = rel.strip_prefix("users\\") {
         if !after_users.contains('\\') {
             return Err(format!("禁止清理用户主目录根路径: {}", normalized));
+        }
+        if let Some((_, sub_rel)) = after_users.split_once('\\') {
+            if PROTECTED_USER_EXACT_ITEMS.iter().any(|&item| sub_rel == item) {
+                return Err(format!(
+                    "受保护的用户核心目录/注册表文件禁止整目录清理: {}",
+                    normalized
+                ));
+            }
         }
     }
 
@@ -240,10 +303,23 @@ mod tests {
             "C:\\Program Files",
             "C:\\Program Files (x86)",
             "C:\\ProgramData",
+            "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform",
             "C:\\Users",
             "C:\\Users\\Admin",
+            "C:\\Users\\Admin\\AppData",
+            "C:\\Users\\Admin\\AppData\\Local",
+            "C:\\Users\\Admin\\AppData\\Roaming",
+            "C:\\Users\\Admin\\Desktop",
+            "C:\\Users\\Admin\\Documents",
+            "C:\\Users\\Admin\\NTUSER.DAT",
+            "C:\\pagefile.sys",
+            "C:\\hiberfil.sys",
+            "C:\\swapfile.sys",
+            "C:\\bootmgr",
+            "C:\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
             "D:\\$Recycle.Bin",
             "E:\\System Volume Information\\tracking.log",
+            "D:\\Projects\\其他小文件",
         ] {
             assert!(
                 validate_purge_path(bad).is_err(),

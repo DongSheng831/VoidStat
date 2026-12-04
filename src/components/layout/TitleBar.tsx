@@ -1,12 +1,23 @@
 import type { LucideIcon } from 'lucide-react';
-import { Command, Cpu, Flame, FolderPlus, HardDrive, RefreshCw } from 'lucide-react';
+import {
+  Command,
+  Cpu,
+  Flame,
+  FolderPlus,
+  HardDrive,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+} from 'lucide-react';
 import type { ActiveTab } from '../../types';
 
 interface TitleBarProps {
   activeTab: ActiveTab;
   isScanning: boolean;
+  beginnerSafeMode: boolean;
   onSelectTab: (tab: ActiveTab) => void;
   onRescanAll: () => void;
+  onToggleBeginnerSafeMode: () => void;
   onOpenMountModal: () => void;
   onOpenMiniHud: () => void;
 }
@@ -20,8 +31,10 @@ const TABS: { id: ActiveTab; label: string; icon: LucideIcon }[] = [
 export function TitleBar({
   activeTab,
   isScanning,
+  beginnerSafeMode,
   onSelectTab,
   onRescanAll,
+  onToggleBeginnerSafeMode,
   onOpenMountModal,
   onOpenMiniHud,
 }: TitleBarProps) {
@@ -74,6 +87,29 @@ export function TitleBar({
 
       {/* Right Global Actions */}
       <div className="flex items-center gap-2">
+        <button
+          onClick={onToggleBeginnerSafeMode}
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+            beginnerSafeMode
+              ? 'bg-emerald-500/10 hover:bg-emerald-500/20 border-emerald-500/35 text-emerald-300'
+              : 'bg-amber-500/10 hover:bg-amber-500/20 border-amber-500/35 text-amber-300'
+          }`}
+          title={
+            beginnerSafeMode
+              ? '新手护盾已开启：自动锁定系统核心、已安装程序、AppData 配置与 C 盘运行文件，防止误删。点击可切换专家模式'
+              : '专家模式：允许暂存已安装程序与 C 盘运行文件（系统禁区仍保持硬锁保护）。点击切回新手护盾'
+          }
+        >
+          {beginnerSafeMode ? (
+            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+          ) : (
+            <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+          )}
+          <span className="hidden xl:inline">
+            {beginnerSafeMode ? '新手护盾: 开' : '专家模式'}
+          </span>
+        </button>
+
         <button
           onClick={onRescanAll}
           className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0B0B0F] hover:bg-white/[0.08] border border-white/[0.08] text-xs text-zinc-300 transition-colors"

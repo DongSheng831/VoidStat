@@ -1,5 +1,5 @@
 import type React from 'react';
-import { FolderOpen, HardDrive } from 'lucide-react';
+import { FolderOpen, HardDrive, Lock } from 'lucide-react';
 import {
   CATEGORY_META,
   DEPTH_SURFACES,
@@ -7,6 +7,7 @@ import {
 } from '../../constants/palette';
 import type { CategoryKey, FileNode } from '../../types';
 import { formatSize, getFileExt } from '../../utils/format';
+import { classifyPathSafety, isBlockedByShield } from '../../utils/safety';
 import { subtreeMatchesFilters } from '../../utils/tree';
 
 export interface LayoutTreeNode {
@@ -25,6 +26,7 @@ interface NestedTreemapNodeProps {
   hoveredNodeId: string | null;
   hoveredAncestors: Set<string>;
   stagedIds: Set<string>;
+  beginnerSafeMode: boolean;
   filterActive: boolean;
   queryLower: string;
   minSizeGB: number;
@@ -40,6 +42,7 @@ export function NestedTreemapNode({
   hoveredNodeId,
   hoveredAncestors,
   stagedIds,
+  beginnerSafeMode,
   filterActive,
   queryLower,
   minSizeGB,
@@ -57,6 +60,8 @@ export function NestedTreemapNode({
   const isDriveContainer = Boolean(node.isDriveRoot);
   const meta = CATEGORY_META[node.category] || CATEGORY_META.code;
   const isStaged = stagedIds.has(node.id);
+  const safety = classifyPathSafety(node.fullPath || node.name, node.name, isDriveContainer);
+  const isProtected = isBlockedByShield(safety, beginnerSafeMode);
   const isDirectlyHovered = hoveredNodeId === node.id;
   const isInAncestorChain = hoveredAncestors.has(node.id);
 
@@ -89,7 +94,7 @@ export function NestedTreemapNode({
 
   const handleDragStart = (e: React.DragEvent) => {
     e.stopPropagation();
-    if (isDriveContainer) {
+    if (isDriveContainer || isProtected) {
       e.preventDefault();
       return;
     }
@@ -100,7 +105,7 @@ export function NestedTreemapNode({
   if (isFolder) {
     return (
       <div
-        draggable={!isStaged && !isDriveContainer}
+        draggable={!isStaged && !isDriveContainer && !isProtected}
         onDragStart={handleDragStart}
         onMouseEnter={(e) => {
           e.stopPropagation();
@@ -181,15 +186,25 @@ export function NestedTreemapNode({
 
             <div className="flex items-center gap-1 shrink-0">
               {w >= 135 && isDirectlyHovered && !isStaged && !isDriveContainer && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onStageItem(node);
-                  }}
-                  className="px-1.5 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/40 border border-rose-500/40 text-[9px] font-medium text-rose-200 leading-none transition-colors"
-                >
-                  + 暂存
-                </button>
+                isProtected ? (
+                  <span
+                    title={safety.reason}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[9px] font-medium text-emerald-300 leading-none"
+                  >
+                    <Lock className="w-2.5 h-2.5" />
+                    保护
+                  </span>
+                ) : (
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onStageItem(node);
+                    }}
+                    className="px-1.5 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/40 border border-rose-500/40 text-[9px] font-medium text-rose-200 leading-none transition-colors"
+                  >
+                    + 暂存
+                  </button>
+                )
               )}
               <span className="font-mono tabular-nums text-[10px] text-zinc-400 leading-none">
                 {formatSize(node.computedSize)}
@@ -206,6 +221,7 @@ export function NestedTreemapNode({
               hoveredNodeId={hoveredNodeId}
               hoveredAncestors={hoveredAncestors}
               stagedIds={stagedIds}
+              beginnerSafeMode={beginnerSafeMode}
               filterActive={filterActive}
               queryLower={queryLower}
               minSizeGB={minSizeGB}
@@ -252,7 +268,7 @@ export function NestedTreemapNode({
 
   return (
     <div
-      draggable={!isStaged}
+      draggable={!isStaged && !isProtected}
       onDragStart={handleDragStart}
       onMouseEnter={(e) => {
         e.stopPropagation();
@@ -292,15 +308,25 @@ export function NestedTreemapNode({
               {node.name}
             </span>
             {isDirectlyHovered && !isStaged && w >= 100 ? (
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onStageItem(node);
-                }}
-                className="px-1.5 py-0.5 rounded bg-rose-500/25 hover:bg-rose-500/45 border border-rose-500/40 text-[9px] text-rose-100 shrink-0 leading-none"
-              >
-                + 暂存
-              </button>
+              isProtected ? (
+                <span
+                  title={safety.reason}
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-[9px] text-emerald-200 shrink-0 leading-none"
+                >
+                  <Lock className="w-2.5 h-2.5" />
+                  保护
+                </span>
+              ) : (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onStageItem(node);
+                  }}
+                  className="px-1.5 py-0.5 rounded bg-rose-500/25 hover:bg-rose-500/45 border border-rose-500/40 text-[9px] text-rose-100 shrink-0 leading-none"
+                >
+                  + 暂存
+                </button>
+              )
             ) : (
               ext &&
               w >= 88 && (

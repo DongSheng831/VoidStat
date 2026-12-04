@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CATEGORY_META } from '../../constants/palette';
 import type { CategoryKey, DepthSetting, FileNode } from '../../types';
 import { formatSize } from '../../utils/format';
+import { classifyPathSafety } from '../../utils/safety';
 import { squarifyLayout } from '../../utils/treemap';
 import { type LayoutTreeNode, NestedTreemapNode } from './NestedTreemapNode';
 
@@ -27,6 +28,7 @@ interface NestedTreemapViewportProps {
   hoveredNodeId: string | null;
   hoveredAncestors: Set<string>;
   stagedIds: Set<string>;
+  beginnerSafeMode: boolean;
   searchQuery: string;
   minSizeGB: number;
   categoryFilter: CategoryKey | 'all';
@@ -144,6 +146,7 @@ export function NestedTreemapViewport({
   hoveredNodeId,
   hoveredAncestors,
   stagedIds,
+  beginnerSafeMode,
   searchQuery,
   minSizeGB,
   categoryFilter,
@@ -215,6 +218,7 @@ export function NestedTreemapViewport({
             hoveredNodeId={hoveredNodeId}
             hoveredAncestors={hoveredAncestors}
             stagedIds={stagedIds}
+            beginnerSafeMode={beginnerSafeMode}
             filterActive={filterActive}
             queryLower={queryLower}
             minSizeGB={minSizeGB}
@@ -250,6 +254,26 @@ export function NestedTreemapViewport({
           <div className="text-[10px] font-mono text-zinc-400 break-all leading-snug mb-2">
             {tooltip.node.fullPath}
           </div>
+          {(() => {
+            const safety = classifyPathSafety(
+              tooltip.node.fullPath || tooltip.node.name,
+              tooltip.node.name,
+              tooltip.node.isDriveRoot
+            );
+            if (safety.level === 'safe') return null;
+            return (
+              <div
+                className={`mb-2 px-2 py-1 rounded text-[10px] border leading-snug ${
+                  safety.level === 'forbidden'
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                }`}
+              >
+                {safety.level === 'forbidden' ? '🔒 ' : '⚠️ '}
+                <strong>{safety.badge}</strong>：{safety.reason}
+              </div>
+            );
+          })()}
           <div className="grid grid-cols-4 gap-1.5 pt-2 border-t border-white/[0.08] font-mono tabular-nums">
             <div>
               <div className="text-[9px] text-zinc-500">精确体积</div>

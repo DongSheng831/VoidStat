@@ -1,6 +1,6 @@
 [package]
 name = "voidstat"
-version = "0.1.2"
+version = "0.1.3"
 description = "VoidStat — OLED Disk Visualization & Memory Command Desktop Client"
 authors = ["VoidStat"]
 edition = "2021"
