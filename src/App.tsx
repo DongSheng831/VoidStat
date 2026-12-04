@@ -770,15 +770,34 @@ export default function App() {
   };
 
   const resetMockData = async () => {
-    const { drives: resetDrives, memory } = await systemApi.resetWorkspace();
-    setDrives(resetDrives);
-    setActiveDriveId('ALL');
-    setCurrentNodeId('ALL-ROOT');
-    setStagedItems([]);
-    setProcesses(memory.processes);
-    setCompressedGB(memory.compressedGB);
-    setRamHistory(memory.history);
-    showToast('已重置全部 6 个工作站盘符与 64 GB 内存数据', 'cyan');
+    if (isScanning) {
+      showToast('正在扫描磁盘，请等待本次扫描完成后再重置', 'amber');
+      return;
+    }
+    try {
+      const { drives: resetDrives, memory } = await systemApi.resetWorkspace();
+      setDrives(resetDrives);
+      setActiveDriveId('ALL');
+      setCurrentNodeId('ALL-ROOT');
+      setStagedItems([]);
+      setSearchQuery('');
+      setCategoryFilter('all');
+      setTotalRamGB(memory.totalRamGB);
+      setWiredGB(memory.wiredGB);
+      setCompressedGB(memory.compressedGB);
+      setProcesses(memory.processes);
+      setRamHistory(memory.history.slice(-60));
+
+      if (isTauriRuntime()) {
+        showToast('已重置工作区并清空暂存舱，正在重新扫描全部磁盘...', 'cyan');
+        await runScanAll(resetDrives);
+      } else {
+        showToast('已重置全部 6 个工作站盘符与 64 GB 内存数据', 'cyan');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '重置数据失败';
+      showToast(msg, 'rose');
+    }
   };
 
   const handleSmartTrim = useCallback(async () => {
@@ -994,6 +1013,7 @@ export default function App() {
         totalRamGB={totalRamGB}
         ramStats={ramStats}
         isTrimming={isTrimming}
+        isScanning={isScanning}
         stagedItems={stagedItems}
         totalStagedGB={totalStagedGB}
         isDragOverDock={isDragOverDock}

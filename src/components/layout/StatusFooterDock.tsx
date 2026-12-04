@@ -8,6 +8,7 @@ interface StatusFooterDockProps {
   totalRamGB: number;
   ramStats: RamStats;
   isTrimming: boolean;
+  isScanning: boolean;
   stagedItems: StagedItem[];
   totalStagedGB: number;
   isDragOverDock: boolean;
@@ -24,6 +25,7 @@ export function StatusFooterDock({
   totalRamGB,
   ramStats,
   isTrimming,
+  isScanning,
   stagedItems,
   totalStagedGB,
   isDragOverDock,
@@ -82,7 +84,8 @@ export function StatusFooterDock({
       <div className="flex items-center gap-2.5">
         <button
           onClick={onResetMockData}
-          className="hidden md:flex items-center gap-1 px-2 py-1 rounded text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors"
+          disabled={isScanning}
+          className="hidden md:flex items-center gap-1 px-2 py-1 rounded text-[11px] text-zinc-500 hover:text-zinc-300 disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
         >
           <RotateCcw className="w-3 h-3" />
           <span>重置数据</span>
