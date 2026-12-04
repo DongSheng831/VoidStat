@@ -289,7 +289,10 @@ export default function App() {
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.altKey || e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if (
+        ((e.altKey || e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') ||
+        (!isTauriRuntime() && e.altKey && e.shiftKey && e.code === 'KeyV')
+      ) {
         e.preventDefault();
         setShowMiniHud((prev) => !prev);
       } else if (e.key === 'Escape') {
@@ -431,8 +434,17 @@ export default function App() {
       }
     });
 
-    void subscribeHudSelectDrive((driveId) => {
-      if (active) selectDriveRef.current(driveId);
+    void subscribeHudSelectDrive((target) => {
+      if (!active) return;
+      if (target === 'TAB:storage') {
+        setActiveTab('storage');
+      } else if (target === 'TAB:memory') {
+        setActiveTab('memory');
+      } else if (target === 'TAB:blackholes') {
+        setActiveTab('blackholes');
+      } else {
+        selectDriveRef.current(target);
+      }
     }).then((fn) => {
       if (!active) {
         fn();
@@ -862,11 +874,6 @@ export default function App() {
     showToast(`已复制路径：${path}`, 'cyan');
   };
 
-  const topRamProcess = useMemo(
-    () => [...processes].sort((a, b) => b.activeGB - a.activeGB)[0],
-    [processes]
-  );
-
   return (
     <div className="min-h-screen bg-[#000000] text-zinc-100 flex flex-col font-sans selection:bg-cyan-500/30 selection:text-cyan-200 overflow-hidden">
       {/* Hidden real directory input */}
@@ -1045,10 +1052,11 @@ export default function App() {
         totalRamGB={totalRamGB}
         computedDrives={computedDrives}
         ramStats={ramStats}
-        topRamProcess={topRamProcess}
+        processes={processes}
         isTrimming={isTrimming}
         onClose={() => setShowMiniHud(false)}
         onSelectDrive={selectDrive}
+        onSelectTab={setActiveTab}
         onSmartTrim={handleSmartTrim}
       />
 

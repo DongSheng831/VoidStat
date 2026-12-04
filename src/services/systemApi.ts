@@ -186,7 +186,12 @@ export async function hideNativeMiniHud(): Promise<void> {
 }
 
 export async function focusMainDriveFromHud(driveId: string): Promise<void> {
-  if (!isTauriRuntime()) return;
+  if (!isTauriRuntime()) {
+    if (typeof window !== 'undefined') {
+      window.location.assign('/');
+    }
+    return;
+  }
   await invoke('focus_main_drive', { driveId });
 }
 
@@ -378,7 +383,28 @@ export const mockSystemApi: SystemApi = {
   },
 
   async getLiveMemorySnapshot(): Promise<MemorySnapshotResponse | null> {
-    return null;
+    const processes = createInitialProcesses().sort((a, b) => b.activeGB - a.activeGB);
+    const wiredGB = 5.2;
+    const compressedGB = 3.1;
+    const activeGB = processes.reduce((s, p) => s + p.activeGB, 0);
+    const standbyGB = processes.reduce((s, p) => s + p.standbyGB, 0);
+    const usedGB = activeGB + wiredGB + compressedGB;
+    const freeGB = Math.max(0, TOTAL_RAM_GB - usedGB - standbyGB);
+    const usedPct = (usedGB / TOTAL_RAM_GB) * 100;
+    const standbyPct = (standbyGB / TOTAL_RAM_GB) * 100;
+
+    return {
+      totalRamGB: TOTAL_RAM_GB,
+      usedGB,
+      activeGB,
+      wiredGB,
+      compressedGB,
+      standbyGB,
+      freeGB,
+      usedPct,
+      standbyPct,
+      processes,
+    };
   },
 
   async sampleMemoryTick(
