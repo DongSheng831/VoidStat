@@ -2,9 +2,24 @@
 
 > 纯黑 OLED 极简风格的 Windows 磁盘空间可视化与内存管理桌面客户端。
 
+[![Latest Release](https://img.shields.io/github/v/release/DongSheng831/VoidStat?style=for-the-badge&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=22d3ee)](https://github.com/DongSheng831/VoidStat/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/DongSheng831/VoidStat/total?style=for-the-badge&label=%E6%80%BB%E4%B8%8B%E8%BD%BD%E9%87%8F&color=a855f7)](https://github.com/DongSheng831/VoidStat/releases)
+[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows)](https://github.com/DongSheng831/VoidStat/releases/latest)
+
 基于 **Tauri v2 + Rust + React 18 + TypeScript + Vite + Tailwind CSS** 构建，核心提供 SpaceSniffer 风格的「套娃式」嵌套矩形树图（Nested Matryoshka Treemap）与 Windows Working Set 无损内存瘦身。
 
-> 📖 **新手必看**：查看图文并茂的 [**《VoidStat 新手使用指南》**](docs/USER_GUIDE.md)，3 分钟掌握磁盘清理、空间黑洞、无损内存瘦身与 `Alt+Shift+V` Mini HUD。
+---
+
+## 📥 立即下载 Windows 安装包（免编译，开箱即用）
+
+> 👉 **[点击这里前往最新版下载页（GitHub Releases）](https://github.com/DongSheng831/VoidStat/releases/latest)** ｜ [查看全部历史版本](https://github.com/DongSheng831/VoidStat/releases)
+
+**新手 3 步安装：**
+1. 点击上方蓝色链接进入最新 Release 页面（或在 GitHub 仓库右侧栏点击 **Releases**）。
+2. 拉到页面底部展开 **Assets**，点击下载 **`VoidStat_x.x.x_x64-setup.exe`**（仅约 2.3 MB，无需安装任何开发环境）。
+3. 双击 `.exe` 完成安装。如 Windows SmartScreen 弹出「Windows 已保护你的电脑」提示，点击 **「更多信息」→「仍要运行」** 即可（个人开源项目未购买商业代码签名证书属正常现象）。
+
+> 📖 **新手必看**：安装完成后，查看图文并茂的 [**《VoidStat 新手使用指南》**](docs/USER_GUIDE.md)，3 分钟掌握磁盘清理、空间黑洞、无损内存瘦身与 `Alt+Shift+V` Mini HUD。
 
 ---
 
@@ -81,9 +96,9 @@ npm run tauri build -- --bundles nsis
 
 产物位于 `src-tauri/target/release/bundle/nsis/`。
 
-### GitHub Actions 自动构建草稿 Release
+### GitHub Actions 自动构建并公开发布 Release
 
-仓库已配置 [`.github/workflows/release.yml`](.github/workflows/release.yml)，推送 `v*` 格式标签时将在 `windows-latest` 自动编译 Windows NSIS 安装包并创建草稿 Release：
+仓库已配置 [`.github/workflows/release.yml`](.github/workflows/release.yml)，推送 `v*` 格式标签时将在 `windows-latest` 自动编译 Windows NSIS 安装包并直接公开发布到 [GitHub Releases](https://github.com/DongSheng831/VoidStat/releases)：
 
 ```powershell
 git tag v0.1.0
