@@ -4,6 +4,18 @@
 
 基于 **Tauri v2 + Rust + React 18 + TypeScript + Vite + Tailwind CSS** 构建，核心提供 SpaceSniffer 风格的「套娃式」嵌套矩形树图（Nested Matryoshka Treemap）与 Windows Working Set 无损内存瘦身。
 
+> 📖 **新手必看**：查看图文并茂的 [**《VoidStat 新手使用指南》**](docs/USER_GUIDE.md)，3 分钟掌握磁盘清理、空间黑洞、无损内存瘦身与 `Alt+Shift+V` Mini HUD。
+
+---
+
+## 界面演示
+
+### 磁盘透镜（全部磁盘套娃式嵌套矩形树图）
+![VoidStat 磁盘透镜演示](docs/images/storage-lens.png)
+
+### 内存指挥台（实时物理内存分布与进程树聚合）
+![VoidStat 内存指挥台演示](docs/images/memory-core.png)
+
 ---
 
 ## 已实现核心功能
